@@ -1,0 +1,1307 @@
+openapi: 3.1.0
+
+info:
+  title: Well Informed Products (WIP) — API Contract
+  version: 0.2.0
+  description: >
+    Contrato de endpoints frontend-facing del sistema WIP.
+
+    Este contrato es AGNÓSTICO de la implementación: representa todo lo que la App Móvil
+    y el Panel Admin Web necesitan para completar los 11 casos de uso (CU-01..CU-11)
+    y los 28 requerimientos funcionales (RF-001..RF-028). Detrás puede resolverse con
+    API Gateway (Kong), Backend API (NestJS/hexagonal), REST API (PostgREST) y Auth
+    (Supabase Auth); el cliente sólo ve una base URL unificada y versionada.
+
+    NOTA: Los endpoints del flujo OCR (tag "ocr") están marcados como BORRADOR / POR
+    CONFIRMAR. Se modelan con el enfoque de URL prefirmada hacia Storage (S3), pendiente
+    de validación definitiva.
+  contact:
+    name: Alvaro Parra, Felipe Seguel, Jun Saez
+  license:
+    name: Propietario
+
+servers:
+  - url: https://api.wip.app/v1
+    description: Base URL unificada (frontend-facing)
+
+tags:
+  - name: auth
+    description: Usuarios y sesiones — RF-001, RF-002, RF-003
+  - name: products
+    description: Escaneo, reporte, búsqueda e historial — RF-004..RF-013
+  - name: ocr
+    description: BORRADOR — Ingreso de productos vía OCR — RF-014..RF-017
+  - name: shopping-lists
+    description: Listas de compras — RF-018, RF-019, RF-022
+  - name: prices
+    description: Precios geolocalizados (crowdsourcing) — RF-020, RF-021
+  - name: reports
+    description: Reportes de información errónea — RF-025
+  - name: notifications
+    description: Notificaciones in-app — RF-028
+  - name: admin
+    description: Moderación y administración — RF-023..RF-028
+
+security:
+  - bearerAuth: []
+
+paths:
+
+  # ---------------------------------------------------------------------------
+  # MÓDULO 1 — USUARIOS Y SESIONES
+  # ---------------------------------------------------------------------------
+
+  /auth/register:
+    post:
+      tags: [auth]
+      summary: Registrar cuenta de usuario
+      description: CU-01 — RF-001. Crea una cuenta nueva. Valida formato de email, unicidad y política de contraseña.
+      operationId: registerUser
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterRequest'
+      responses:
+        '201':
+          description: Cuenta creada.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthSession'
+        '409':
+          description: El email ya está registrado.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '422':
+          description: Validación fallida (contraseña débil o campos inválidos).
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/ValidationProblem' }
+
+  /auth/login:
+    post:
+      tags: [auth]
+      summary: Iniciar sesión
+      description: CU-02 — RF-002. Autentica credenciales y devuelve sesión (JWT). Bloqueo temporal tras 5 intentos fallidos.
+      operationId: loginUser
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: Sesión iniciada.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthSession'
+        '401':
+          description: Credenciales inválidas (mensaje genérico, no revela qué campo falló).
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '423':
+          description: Acceso bloqueado temporalmente (15 min) tras 5 intentos fallidos.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+
+  /auth/logout:
+    post:
+      tags: [auth]
+      summary: Cerrar sesión
+      description: CU-11 — RF-003. Invalida el token de sesión activo.
+      operationId: logoutUser
+      responses:
+        '204':
+          description: Sesión cerrada; token invalidado.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  # ---------------------------------------------------------------------------
+  # MÓDULO 2 — ESCANEO, REPORTE, BÚSQUEDA E HISTORIAL
+  # ---------------------------------------------------------------------------
+
+  /products/scan:
+    post:
+      tags: [products]
+      summary: Escanear producto y obtener reporte
+      description: >
+        CU-03 + CU-04 — RF-004, RF-005, RF-006, RF-007, RF-008, RF-009, RF-010.
+        Orquesta: búsqueda local → API externa (Open Food Facts) → evaluación IA → persistencia local.
+        Devuelve el reporte completo. Si no se encuentra en ningún catálogo, responde 404 con
+        indicación de registro manual (RF-013).
+      operationId: scanProduct
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ScanRequest'
+      responses:
+        '200':
+          description: Reporte completo del producto.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductReport'
+        '404':
+          description: RF-013 — Producto no encontrado (local + API externa). Ofrecer registro manual (OCR).
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/ProductNotFoundProblem' }
+        '502':
+          description: La API externa o el módulo IA no respondió. Puede devolver datos crudos sin nota de salud.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '504':
+          description: Timeout (>5s) de la API externa. Sugerir registro manual.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /products:
+    get:
+      tags: [products]
+      summary: Buscar productos por nombre o marca
+      description: CU-11 — RF-012. Búsqueda en catálogo local, coincidencias parciales por nombre y marca.
+      operationId: searchProducts
+      parameters:
+        - name: query
+          in: query
+          description: Texto libre (subcadena) sobre nombre y/o marca.
+          schema: { type: string }
+        - name: brand
+          in: query
+          schema: { type: string }
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Lista paginada de resultados.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductSummaryPage'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /products/{productId}:
+    get:
+      tags: [products]
+      summary: Obtener reporte completo del producto
+      description: RF-010 — Reporte completo (nota de salud, alérgenos, ingredientes interpretados, tabla nutricional).
+      operationId: getProduct
+      parameters:
+        - $ref: '#/components/parameters/ProductId'
+      responses:
+        '200':
+          description: Reporte completo del producto.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProductReport'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /me/scan-history:
+    get:
+      tags: [products]
+      summary: Historial de productos escaneados
+      description: CU-06 — RF-011. Historial cronológico del usuario (más reciente primero), persistente entre sesiones.
+      operationId: getScanHistory
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Historial paginado.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScanHistoryPage'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  # ---------------------------------------------------------------------------
+  # MÓDULO 3 — INGRESO DE NUEVOS PRODUCTOS (OCR)  [BORRADOR / POR CONFIRMAR]
+  # ---------------------------------------------------------------------------
+
+  /products/ocr/upload-url:
+    post:
+      tags: [ocr]
+      summary: '[BORRADOR] Solicitar URL prefirmada para subir la etiqueta'
+      description: >
+        BORRADOR — POR CONFIRMAR. CU-05 — RF-014.
+        Paso 1 del flujo OCR: el backend entrega una URL prefirmada hacia Storage (S3).
+        El cliente sube la imagen directamente a esa URL (PUT) sin pasar el binario por el backend.
+        Acepta JPEG/PNG, resolución mínima 640x480.
+      operationId: createOcrUploadUrl
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OcrUploadUrlRequest'
+      responses:
+        '201':
+          description: URL prefirmada generada.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OcrUploadUrlResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /products/ocr:
+    post:
+      tags: [ocr]
+      summary: '[BORRADOR] Procesar imagen con OCR'
+      description: >
+        BORRADOR — POR CONFIRMAR. CU-05 — RF-015.
+        Paso 2: tras subir la imagen al Storage, se dispara el OCR con el objectKey.
+        Devuelve el texto extraído de ingredientes para edición y confirmación del usuario (RF-016).
+      operationId: processOcr
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OcrProcessRequest'
+      responses:
+        '200':
+          description: Texto de ingredientes extraído.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OcrResult'
+        '422':
+          description: Imagen de calidad insuficiente; solicitar nueva captura.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /products/community:
+    post:
+      tags: [products]
+      summary: Registrar producto nuevo (comunitario)
+      description: >
+        CU-05 — RF-016, RF-017. Crea un producto con el texto de ingredientes confirmado por el usuario
+        más datos complementarios (nombre, marca, categoría). Queda en estado "pending_verification"
+        y entra a la cola de moderación (CU-09).
+      operationId: createCommunityProduct
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CommunityProductRequest'
+      responses:
+        '201':
+          description: Producto registrado en estado pendiente de verificación.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Product'
+        '422':
+          description: Campos obligatorios faltantes (nombre, marca o categoría).
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/ValidationProblem' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  # ---------------------------------------------------------------------------
+  # MÓDULO 4 — LISTAS DE COMPRAS
+  # ---------------------------------------------------------------------------
+
+  /shopping-lists:
+    get:
+      tags: [shopping-lists]
+      summary: Listar listas de compras del usuario
+      description: CU-07 — RF-018.
+      operationId: getShoppingLists
+      responses:
+        '200':
+          description: Listas del usuario.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/ShoppingList' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [shopping-lists]
+      summary: Crear lista de compras
+      description: CU-07 — RF-018. Nombre obligatorio (máx 50 caracteres).
+      operationId: createShoppingList
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ShoppingListCreate'
+      responses:
+        '201':
+          description: Lista creada.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ShoppingList' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /shopping-lists/{listId}:
+    parameters:
+      - $ref: '#/components/parameters/ListId'
+    get:
+      tags: [shopping-lists]
+      summary: Obtener lista con sus ítems
+      operationId: getShoppingList
+      responses:
+        '200':
+          description: Detalle de la lista.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ShoppingList' }
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    patch:
+      tags: [shopping-lists]
+      summary: Renombrar lista
+      description: CU-07 — RF-019. Sólo el propietario puede renombrar.
+      operationId: updateShoppingList
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string, maxLength: 50 }
+              required: [name]
+      responses:
+        '200':
+          description: Lista actualizada.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ShoppingList' }
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    delete:
+      tags: [shopping-lists]
+      summary: Eliminar lista completa
+      description: CU-07 — RF-019. Acción irreversible; sólo el propietario.
+      operationId: deleteShoppingList
+      responses:
+        '204':
+          description: Lista eliminada.
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /shopping-lists/{listId}/items:
+    parameters:
+      - $ref: '#/components/parameters/ListId'
+    post:
+      tags: [shopping-lists]
+      summary: Agregar ítem a la lista
+      description: CU-07 — RF-018. Ítem desde catálogo (productId) o texto libre.
+      operationId: addShoppingListItem
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ShoppingListItemCreate'
+      responses:
+        '201':
+          description: Ítem agregado.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ShoppingListItem' }
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /shopping-lists/{listId}/items/{itemId}:
+    parameters:
+      - $ref: '#/components/parameters/ListId'
+      - $ref: '#/components/parameters/ItemId'
+    patch:
+      tags: [shopping-lists]
+      summary: Editar ítem (marcar comprado / modificar)
+      description: CU-07 — RF-018, RF-019.
+      operationId: updateShoppingListItem
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ShoppingListItemUpdate'
+      responses:
+        '200':
+          description: Ítem actualizado.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ShoppingListItem' }
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    delete:
+      tags: [shopping-lists]
+      summary: Eliminar ítem
+      description: CU-07 — RF-019. Propietario y colaboradores pueden eliminar ítems individuales.
+      operationId: deleteShoppingListItem
+      responses:
+        '204':
+          description: Ítem eliminado.
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /shopping-lists/{listId}/share:
+    parameters:
+      - $ref: '#/components/parameters/ListId'
+    get:
+      tags: [shopping-lists]
+      summary: Obtener representación en texto plano para compartir
+      description: >
+        CU-07 — RF-022. Devuelve la lista en texto plano legible. El acto de compartir usa las
+        funciones nativas del dispositivo (share sheet / share intent / Web Share API) en el cliente.
+      operationId: getShoppingListShareText
+      responses:
+        '200':
+          description: Texto plano de la lista.
+          content:
+            text/plain:
+              schema: { type: string }
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  # ---------------------------------------------------------------------------
+  # MÓDULO 4 — PRECIOS GEOLOCALIZADOS
+  # ---------------------------------------------------------------------------
+
+  /products/{productId}/prices:
+    parameters:
+      - $ref: '#/components/parameters/ProductId'
+    get:
+      tags: [prices]
+      summary: Consultar precios comunitarios de un producto
+      description: >
+        CU-08 — RF-021. Si se envían lat/lng, ordena por cercanía; si no, por fecha descendente.
+        Marca como desactualizados los precios con más de 30 días.
+      operationId: getProductPrices
+      parameters:
+        - name: lat
+          in: query
+          schema: { type: number, format: double }
+        - name: lng
+          in: query
+          schema: { type: number, format: double }
+      responses:
+        '200':
+          description: Lista de precios reportados.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Price' }
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [prices]
+      summary: Aportar precio de un producto
+      description: >
+        CU-08 — RF-020. Registra precio con geolocalización (con consentimiento) o tienda manual.
+        No acepta precios negativos ni con formato inválido.
+      operationId: addProductPrice
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PriceCreate'
+      responses:
+        '201':
+          description: Precio registrado.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Price' }
+        '422':
+          description: Precio inválido (negativo o formato incorrecto).
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/ValidationProblem' }
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  # ---------------------------------------------------------------------------
+  # MÓDULO 5 — REPORTES DE INFORMACIÓN ERRÓNEA (usuario)
+  # ---------------------------------------------------------------------------
+
+  /products/{productId}/reports:
+    parameters:
+      - $ref: '#/components/parameters/ProductId'
+    post:
+      tags: [reports]
+      summary: Reportar información errónea de un producto
+      description: >
+        CU-10 — RF-025. El usuario reporta errores (IA errónea, ingredientes incompletos, otro).
+        El reporte entra a la cola de moderación; el usuario es notificado al resolverse.
+      operationId: reportProduct
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReportCreate'
+      responses:
+        '201':
+          description: Reporte enviado para verificación.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Report' }
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  # ---------------------------------------------------------------------------
+  # NOTIFICACIONES IN-APP
+  # ---------------------------------------------------------------------------
+
+  /me/notifications:
+    get:
+      tags: [notifications]
+      summary: Listar notificaciones del usuario
+      description: RF-028. Centro de notificaciones in-app; incluye badge de no leídas.
+      operationId: getNotifications
+      parameters:
+        - name: unreadOnly
+          in: query
+          schema: { type: boolean, default: false }
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Notificaciones paginadas.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotificationPage'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /me/notifications/{notificationId}:
+    parameters:
+      - $ref: '#/components/parameters/NotificationId'
+    patch:
+      tags: [notifications]
+      summary: Marcar notificación como leída
+      description: RF-028.
+      operationId: markNotificationRead
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                read: { type: boolean }
+              required: [read]
+      responses:
+        '200':
+          description: Notificación actualizada.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Notification' }
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  # ---------------------------------------------------------------------------
+  # MÓDULO 5 — ADMINISTRACIÓN Y MODERACIÓN  (rol Administrador, RF-026)
+  # ---------------------------------------------------------------------------
+
+  /admin/dashboard:
+    get:
+      tags: [admin]
+      summary: Dashboard de administración
+      description: RF-027. Contadores de cola y estadísticas. Sólo rol Administrador.
+      operationId: getAdminDashboard
+      responses:
+        '200':
+          description: Métricas del dashboard.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminDashboard' }
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /admin/moderation/products:
+    get:
+      tags: [admin]
+      summary: Cola de moderación de productos
+      description: CU-09 — RF-023, RF-027. Lista productos por estado (por defecto pendientes). Sólo Administrador.
+      operationId: getModerationQueue
+      parameters:
+        - name: status
+          in: query
+          schema:
+            $ref: '#/components/schemas/ProductStatus'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Cola paginada de productos.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ModerationProductPage' }
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /admin/moderation/products/{productId}:
+    parameters:
+      - $ref: '#/components/parameters/ProductId'
+    get:
+      tags: [admin]
+      summary: Detalle de producto en moderación
+      description: CU-09 — RF-023. Incluye texto OCR, imagen original de la etiqueta y usuario que lo registró.
+      operationId: getModerationProduct
+      responses:
+        '200':
+          description: Detalle para moderación.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ModerationProductDetail' }
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    patch:
+      tags: [admin]
+      summary: Aprobar o rechazar producto (con edición de OCR)
+      description: >
+        CU-09 — RF-023, RF-024. El administrador puede editar el texto de ingredientes OCR y luego
+        aprobar (si se editó, se re-evalúa con IA) o rechazar (motivo obligatorio; notifica al usuario).
+        Se registra log de auditoría.
+      operationId: moderateProduct
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ModerationDecision'
+      responses:
+        '200':
+          description: Producto moderado.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Product' }
+        '422':
+          description: Rechazo sin motivo obligatorio.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/ValidationProblem' }
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /admin/reports:
+    get:
+      tags: [admin]
+      summary: Cola de reportes de información errónea
+      description: CU-10 — RF-025, RF-027. Sólo Administrador.
+      operationId: getReportQueue
+      parameters:
+        - name: status
+          in: query
+          schema:
+            $ref: '#/components/schemas/ReportStatus'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Cola paginada de reportes.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReportPage' }
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /admin/reports/{reportId}:
+    parameters:
+      - $ref: '#/components/parameters/ReportId'
+    patch:
+      tags: [admin]
+      summary: Resolver reporte
+      description: CU-10 — RF-025, RF-028. El administrador corrige (si procede) y cierra; notifica al usuario.
+      operationId: resolveReport
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReportResolution'
+      responses:
+        '200':
+          description: Reporte resuelto.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Report' }
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+# =============================================================================
+# COMPONENTS
+# =============================================================================
+
+components:
+
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: RF-002, RF-026. JWT emitido por el módulo de autenticación. El rol viaja en el token.
+
+  parameters:
+    Page:
+      name: page
+      in: query
+      schema: { type: integer, minimum: 1, default: 1 }
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+    ProductId:
+      name: productId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    ListId:
+      name: listId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    ItemId:
+      name: itemId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    ReportId:
+      name: reportId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    NotificationId:
+      name: notificationId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+
+  responses:
+    Unauthorized:
+      description: Token ausente, inválido o expirado.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Forbidden:
+      description: RF-026 — El usuario no tiene el rol requerido (p. ej. no es Administrador).
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    NotFound:
+      description: Recurso no encontrado.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+
+  schemas:
+
+    # --- Errores (RFC 9457 Problem Details) ---
+    Problem:
+      type: object
+      properties:
+        type: { type: string, format: uri, default: 'about:blank' }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        instance: { type: string }
+      required: [title, status]
+    ValidationProblem:
+      allOf:
+        - $ref: '#/components/schemas/Problem'
+        - type: object
+          properties:
+            errors:
+              type: array
+              items:
+                type: object
+                properties:
+                  field: { type: string }
+                  message: { type: string }
+    ProductNotFoundProblem:
+      allOf:
+        - $ref: '#/components/schemas/Problem'
+        - type: object
+          properties:
+            canRegisterManually:
+              type: boolean
+              description: RF-013 — indica al cliente que ofrezca el flujo de registro vía OCR.
+              default: true
+            barcode: { type: string }
+
+    # --- Auth ---
+    RegisterRequest:
+      type: object
+      properties:
+        username: { type: string }
+        email: { type: string, format: email }
+        password:
+          type: string
+          format: password
+          description: 'RF-001: ≥8 caracteres, 1 mayúscula, 1 número, 1 carácter especial.'
+          minLength: 8
+      required: [username, email, password]
+    LoginRequest:
+      type: object
+      properties:
+        email: { type: string, format: email }
+        password: { type: string, format: password }
+      required: [email, password]
+    AuthSession:
+      type: object
+      properties:
+        accessToken: { type: string, description: JWT }
+        refreshToken: { type: string }
+        tokenType: { type: string, default: Bearer }
+        expiresIn: { type: integer, description: Segundos de vigencia. }
+        user: { $ref: '#/components/schemas/User' }
+      required: [accessToken, user]
+    User:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        username: { type: string }
+        email: { type: string, format: email }
+        role: { $ref: '#/components/schemas/Role' }
+      required: [id, email, role]
+    Role:
+      type: string
+      enum: [user, admin]
+      description: RF-026 — roles diferenciados.
+
+    # --- Productos / reporte ---
+    ScanRequest:
+      type: object
+      properties:
+        barcode:
+          type: string
+          description: Código de barras EAN-13, EAN-8 o UPC-A.
+      required: [barcode]
+    HealthScore:
+      type: integer
+      minimum: 1
+      maximum: 7
+      description: 'RF-007: 1 = mayor riesgo, 7 = mayor compatibilidad saludable.'
+    Allergen:
+      type: string
+      description: RF-009 — alérgenos normados.
+      enum:
+        - gluten_cereals
+        - crustaceans
+        - eggs
+        - fish
+        - peanuts_soy
+        - milk_lactose
+        - nuts
+        - sulfites
+    ProductCategory:
+      type: string
+      description: RF-017 — categorías predefinidas (extensible por administradores).
+      enum: [beverages, dairy, meat, bakery, snacks, condiments, preserves, frozen, other]
+    ProductStatus:
+      type: string
+      enum: [pending_verification, verified, rejected]
+    Ingredient:
+      type: object
+      properties:
+        originalName: { type: string }
+        plainLanguage:
+          type: string
+          description: RF-008 — interpretación a lenguaje ciudadano (puede ser null si no se pudo interpretar).
+      required: [originalName]
+    NutritionalInfo:
+      type: object
+      description: Información nutricional detallada (estructura flexible).
+      additionalProperties: true
+    Product:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        barcode: { type: string }
+        name: { type: string }
+        brand: { type: string }
+        category: { $ref: '#/components/schemas/ProductCategory' }
+        status: { $ref: '#/components/schemas/ProductStatus' }
+        healthScore: { $ref: '#/components/schemas/HealthScore' }
+        createdAt: { type: string, format: date-time }
+      required: [id, barcode, name, status]
+    ProductReport:
+      description: RF-010 — reporte completo del producto.
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        barcode: { type: string }
+        name: { type: string }
+        brand: { type: string }
+        category: { $ref: '#/components/schemas/ProductCategory' }
+        status: { $ref: '#/components/schemas/ProductStatus' }
+        healthScore:
+          oneOf:
+            - $ref: '#/components/schemas/HealthScore'
+            - type: 'null'
+          description: null cuando la evaluación IA no está disponible (RF-007).
+        healthScoreAvailable:
+          type: boolean
+          description: false → mostrar "Evaluación no disponible temporalmente".
+        allergens:
+          type: array
+          items: { $ref: '#/components/schemas/Allergen' }
+        ingredients:
+          type: array
+          items: { $ref: '#/components/schemas/Ingredient' }
+        ingredientsText: { type: string }
+        nutritionalInfo: { $ref: '#/components/schemas/NutritionalInfo' }
+        source:
+          type: string
+          enum: [local, external_api, community]
+          description: Origen de los datos (RF-005, RF-006).
+      required: [id, barcode, name, allergens, ingredients]
+    ProductSummary:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        brand: { type: string }
+        category: { $ref: '#/components/schemas/ProductCategory' }
+        healthScore: { $ref: '#/components/schemas/HealthScore' }
+      required: [id, name]
+    ProductSummaryPage:
+      allOf:
+        - $ref: '#/components/schemas/Page'
+        - type: object
+          properties:
+            items:
+              type: array
+              items: { $ref: '#/components/schemas/ProductSummary' }
+    ScanHistoryEntry:
+      type: object
+      properties:
+        productId: { type: string, format: uuid }
+        name: { type: string }
+        healthScore: { $ref: '#/components/schemas/HealthScore' }
+        scannedAt: { type: string, format: date-time }
+      required: [productId, name, scannedAt]
+    ScanHistoryPage:
+      allOf:
+        - $ref: '#/components/schemas/Page'
+        - type: object
+          properties:
+            items:
+              type: array
+              items: { $ref: '#/components/schemas/ScanHistoryEntry' }
+
+    # --- OCR (BORRADOR) ---
+    OcrUploadUrlRequest:
+      type: object
+      properties:
+        contentType: { type: string, enum: ['image/jpeg', 'image/png'] }
+        barcode:
+          type: string
+          description: Código de barras original asociado (RF-017).
+      required: [contentType]
+    OcrUploadUrlResponse:
+      type: object
+      properties:
+        uploadUrl: { type: string, format: uri, description: URL prefirmada (PUT) hacia Storage. }
+        objectKey: { type: string, description: Clave del objeto a referenciar luego en /products/ocr. }
+        expiresIn: { type: integer }
+      required: [uploadUrl, objectKey]
+    OcrProcessRequest:
+      type: object
+      properties:
+        objectKey: { type: string }
+      required: [objectKey]
+    OcrResult:
+      type: object
+      properties:
+        extractedText: { type: string, description: RF-015 — texto de ingredientes extraído. }
+        objectKey: { type: string }
+        confidence: { type: number, format: float }
+      required: [extractedText]
+    CommunityProductRequest:
+      type: object
+      properties:
+        barcode: { type: string }
+        name: { type: string }
+        brand: { type: string }
+        category: { $ref: '#/components/schemas/ProductCategory' }
+        ingredientsText:
+          type: string
+          description: RF-016 — texto OCR confirmado/corregido por el usuario.
+        labelImageKey:
+          type: string
+          description: objectKey de la imagen de la etiqueta (BORRADOR/OCR).
+      required: [name, brand, category, ingredientsText]
+
+    # --- Listas de compras ---
+    ShoppingList:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string, maxLength: 50 }
+        ownerId: { type: string, format: uuid }
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/ShoppingListItem' }
+        createdAt: { type: string, format: date-time }
+      required: [id, name, ownerId]
+    ShoppingListCreate:
+      type: object
+      properties:
+        name: { type: string, maxLength: 50 }
+      required: [name]
+    ShoppingListItem:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        productId:
+          oneOf:
+            - { type: string, format: uuid }
+            - { type: 'null' }
+          description: Presente si el ítem proviene del catálogo.
+        freeText:
+          oneOf:
+            - { type: string }
+            - { type: 'null' }
+          description: Presente si el ítem es texto libre.
+        purchased: { type: boolean, default: false }
+      required: [id, purchased]
+    ShoppingListItemCreate:
+      type: object
+      description: Enviar productId (catálogo) o freeText (texto libre).
+      properties:
+        productId: { type: string, format: uuid }
+        freeText: { type: string }
+    ShoppingListItemUpdate:
+      type: object
+      properties:
+        purchased: { type: boolean }
+        freeText: { type: string }
+
+    # --- Precios ---
+    Price:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        productId: { type: string, format: uuid }
+        value: { type: number, format: double, minimum: 0 }
+        currency: { type: string, default: CLP }
+        store:
+          oneOf:
+            - { type: string }
+            - { type: 'null' }
+          description: Tienda/localidad cuando no hay GPS.
+        lat:
+          oneOf: [{ type: number, format: double }, { type: 'null' }]
+        lng:
+          oneOf: [{ type: number, format: double }, { type: 'null' }]
+        distanceMeters:
+          oneOf: [{ type: number }, { type: 'null' }]
+          description: Distancia al usuario si hay geolocalización activa.
+        outdated:
+          type: boolean
+          description: RF-021 — true si el precio tiene más de 30 días.
+        reportedAt: { type: string, format: date-time }
+      required: [id, productId, value, currency, reportedAt]
+    PriceCreate:
+      type: object
+      properties:
+        value: { type: number, format: double, minimum: 0 }
+        currency: { type: string, default: CLP }
+        lat: { type: number, format: double }
+        lng: { type: number, format: double }
+        store:
+          type: string
+          description: Tienda/localidad manual si el usuario no otorga GPS.
+      required: [value]
+
+    # --- Reportes de info errónea ---
+    ReportReason:
+      type: string
+      enum: [incomplete_info, ai_error, other]
+      description: RF-025 — motivos predefinidos.
+    ReportStatus:
+      type: string
+      enum: [pending, resolved]
+    ReportCreate:
+      type: object
+      properties:
+        reason: { $ref: '#/components/schemas/ReportReason' }
+        detail:
+          type: string
+          description: Texto libre (requerido cuando reason = other).
+      required: [reason]
+    Report:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        productId: { type: string, format: uuid }
+        reporterId: { type: string, format: uuid }
+        reason: { $ref: '#/components/schemas/ReportReason' }
+        detail: { type: string }
+        status: { $ref: '#/components/schemas/ReportStatus' }
+        createdAt: { type: string, format: date-time }
+      required: [id, productId, reason, status]
+    ReportResolution:
+      type: object
+      properties:
+        resolutionNote:
+          type: string
+          description: Detalle de la resolución que se notifica al usuario (RF-028).
+      required: [resolutionNote]
+    ReportPage:
+      allOf:
+        - $ref: '#/components/schemas/Page'
+        - type: object
+          properties:
+            items:
+              type: array
+              items: { $ref: '#/components/schemas/Report' }
+
+    # --- Notificaciones ---
+    Notification:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        type:
+          type: string
+          enum: [product_rejected, report_resolved]
+          description: RF-028.
+        title: { type: string }
+        message: { type: string }
+        read: { type: boolean, default: false }
+        createdAt: { type: string, format: date-time }
+      required: [id, type, message, read, createdAt]
+    NotificationPage:
+      allOf:
+        - $ref: '#/components/schemas/Page'
+        - type: object
+          properties:
+            unreadCount:
+              type: integer
+              description: RF-028 — para el badge numérico.
+            items:
+              type: array
+              items: { $ref: '#/components/schemas/Notification' }
+
+    # --- Admin / moderación ---
+    ModerationDecision:
+      type: object
+      properties:
+        action: { type: string, enum: [approve, reject] }
+        ingredientsText:
+          type: string
+          description: RF-024 — texto OCR editado por el administrador (opcional; si cambia, se re-evalúa IA).
+        reason:
+          type: string
+          description: Obligatorio cuando action = reject (RF-023).
+      required: [action]
+    ModerationProductDetail:
+      allOf:
+        - $ref: '#/components/schemas/Product'
+        - type: object
+          properties:
+            ingredientsText: { type: string }
+            labelImageUrl:
+              type: string
+              format: uri
+              description: Imagen original de la etiqueta (RF-023, RF-024).
+            submittedBy: { $ref: '#/components/schemas/User' }
+    ModerationProductPage:
+      allOf:
+        - $ref: '#/components/schemas/Page'
+        - type: object
+          properties:
+            items:
+              type: array
+              items: { $ref: '#/components/schemas/Product' }
+    AdminDashboard:
+      type: object
+      description: RF-027 — métricas operativas.
+      properties:
+        pendingProducts: { type: integer }
+        pendingReports: { type: integer }
+        totalVerifiedProducts: { type: integer }
+        totalUsers: { type: integer }
+      required: [pendingProducts, pendingReports, totalVerifiedProducts, totalUsers]
+
+    # --- Paginación base ---
+    Page:
+      type: object
+      properties:
+        page: { type: integer }
+        limit: { type: integer }
+        total: { type: integer }
